@@ -46,12 +46,51 @@ async function status(port) {
   }
   const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   if (value.service !== 'fy-bridge' || value.version !== 1 || !token) throw new Error('端口上运行的服务版本不匹配，请先关闭旧桥接服务再启动。');
-  return { token, nativeManaged: value.nativeManaged === true };
+  return { token, nativeManaged: value.nativeManaged === true, info:value };
+}
+
+const versionError = '端口上运行的服务版本不匹配，请先关闭旧桥接服务再启动。';
+const occupied = '已有任务或其他连接尚未退出。请先在原连接停止反代；若刚重新加载插件，请稍候再试。';
+const compatible = s => s.routeProtocol===1 && s.probeProtocol===1 && s.serviceBuild==='1.3.1';
+async function compatibleService(port) {
+  const expires=Date.now()+47000;
+  let current = await status(port);
+  while (current && !compatible(current.info)) {
+    const s=current.info;
+    // The earliest managed builds have no build tag. Never replace a manual,
+    // unknown, newer or active service, or one holding a recovery lock.
+    if (!current.nativeManaged || s.configurableCard !== true || (s.serviceBuild != null && !['1.2.0','1.3.0'].includes(s.serviceBuild)) ||
+        ![undefined,1].includes(s.routeProtocol) || ![undefined,1].includes(s.probeProtocol))
+      throw new Error(versionError);
+    if (s.dirty !== false) throw new Error('服务需要恢复原配置，请先处理下方恢复提示。');
+    if (s.active !== null || s.queued !== 0 || s.probing || typeof s.workerConnected !== 'boolean')
+      throw new Error(occupied);
+    if (s.workerConnected) {
+      // A worker that just reloaded can have a live lease for up to 45s.
+      if (Date.now()>=expires) throw new Error(occupied);
+      await delay(1250);
+      current=await status(port);
+      continue;
+    }
+    // The old server rechecks its own queue/owner before agreeing to stop.
+    const res=await fetch('http://127.0.0.1:'+port+'/bridge/shutdown',{
+      method:'POST',redirect:'error',signal:AbortSignal.timeout(3000),
+      headers:{Authorization:'Bearer '+current.token,'Content-Type':'application/json'},body:'{}'
+    });
+    if (!res.ok || (await res.json()).stopped!==true) throw new Error(occupied);
+    for(let i=0;i<20;i++){
+      await delay(150);
+      const next=await status(port);
+      if (!next || compatible(next.info)) return next;
+    }
+    throw new Error(versionError);
+  }
+  return current;
 }
 
 async function start(port) {
-  const existing = await status(port);
-  if (existing) return { ...existing, started: false };
+  const existing = await compatibleService(port);
+  if (existing) return { token:existing.token, nativeManaged:existing.nativeManaged, started:false };
   await mkdir(dataDir, { recursive: true });
   const log = await open(path.join(dataDir, 'native-start.log'), 'a', 0o600);
   let child;
@@ -66,7 +105,8 @@ async function start(port) {
   while (Date.now() < deadline) {
     await delay(250);
     const ready = await status(port);
-    if (ready) return { ...ready, started: true };
+    if (ready && compatible(ready.info)) return { token:ready.token, nativeManaged:ready.nativeManaged, started:true };
+    if (ready) throw new Error(versionError);
   }
   throw new Error('服务未在等待时间内就绪；未重复启动，请查看 .local/fy-bridge/native-start.log。');
 }

@@ -2,11 +2,11 @@
 <html lang="zh-CN">
 <head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>FY 本地反代</title><link rel="stylesheet" href="bridge.css"></head>
 <body><main>
-  <p class="eyebrow">FY BRIDGE</p>
-  <div class="page-heading"><h1>FY 本地反代</h1><p id="close-page-hint" class="close-page-notice" role="status" hidden><span aria-hidden="true">✓</span> 此页可以关闭</p></div>
-  <section aria-live="polite"><p id="status">正在读取后台状态…</p><p id="details" class="hint"></p></section>
+  <div class="page-heading"><h1>FY 本地反代 <small>1.3.1</small></h1><p id="close-page-hint" class="close-page-notice" role="status" hidden><span aria-hidden="true">✓</span> 此页可以关闭</p></div>
   <form id="connection">
-    <div class="actions"><button id="connect" type="submit">启动反代</button><button id="disconnect" type="button" hidden>停止反代</button></div>
+    <div class="service"><div aria-live="polite"><p id="status">正在读取后台状态…</p><p id="details" class="hint"></p></div>
+    <div class="actions"><button id="connect" type="submit">启动反代</button><button id="disconnect" type="button" hidden>停止反代</button></div></div>
+    <div class="setup">
     <details id="connection-config"><summary>连接配置<span id="config-lock-label" class="config-lock-label" hidden>暂不可修改</span></summary>
     <p class="hint">专用卡设置：主提示词只填一个空格，其他内容留空；记忆设为 0，不开启其他功能。</p>
     <label>专用卡地址<input id="card" type="url" required placeholder="粘贴 FY 专用卡的对话页面链接" spellcheck="false"></label>
@@ -23,7 +23,125 @@
       <label>API 密钥<input id="token" type="password" readonly autocomplete="off" spellcheck="false"></label>
       <div class="copy-action"><button id="copy-token" type="button">复制 API 密钥</button><span id="token-status" class="hint" aria-live="polite"></span></div>
     </details>
+    </div>
   </form>
   <section id="recovery" hidden><h2>上次任务需要恢复</h2><p>保留了任务前的原配置。恢复会覆盖对应设置，请先停止在专用卡上的其他操作。</p><button id="restore" type="button">恢复保存的原配置</button></section>
   <section id="manual" hidden><h2>服务已阻塞</h2><p>请在 fy 手动恢复专用卡原配置，并确认没有仍在运行的生成。</p><button id="unlock" type="button">已手动恢复，解除阻塞</button></section>
+  <div class="workspace">
+    <div class="column">
+      <section id="routes">
+        <div class="page-heading"><h2>模型与来源</h2><button id="load" class="minor">读取模型清单</button></div>
+        <div class="current"><span>网页当前选中</span><strong id="current">—</strong></div>
+        <p id="route-error" role="alert" hidden></p>
+        <div class="searchline">
+          <label class="grow"><span class="sr">搜索组合</span><input type="search" id="search" placeholder="输入模型名或来源名" autocomplete="off" spellcheck="false"></label>
+          <label class="check"><input type="checkbox" id="only">仅显示收藏</label>
+        </div>
+        <p id="empty" role="status"></p>
+        <div id="options" hidden>
+          <div class="fields">
+            <label>模型<select id="pick-name"></select></label>
+            <label>站点来源<select id="pick-source"></select></label>
+          </div>
+          <div class="row"><span>FY 计费系数 <strong id="price"></strong></span><span id="draft" class="warn" hidden>已选但未应用到专用卡</span></div>
+          <p class="hint">计费系数不等于实际扣费，最终消耗以 FY 结算为准。</p>
+          <p class="hint">应用会改写专用卡上的 FY 网页选择，需空闲且停留在 Pro 页面。客户端用 fy-current 会跟随当前卡。</p>
+          <div class="actions"><button id="apply">应用到专用卡</button><button class="minor" id="favorite">收藏组合</button></div>
+          <p id="model-status-line" role="status"></p>
+          <details class="fixed">
+            <summary>组合参数预设</summary>
+            <p class="hint">当前所选模型和来源的参数单独保存。留空项沿用网页设置，客户端传入同名参数时优先使用。扩展在发送前写入并从网页复查，结束后尝试恢复原设置。</p>
+            <div class="fields" id="preset-values"></div>
+            <p class="warn">数值预算无法指定或确认 High 档位，设得较高可能增加 FY 点数消耗。</p>
+            <div class="actions"><button id="preset-save">保存预设</button><button class="minor" id="preset-clear">删除预设</button></div>
+            <p role="status" id="preset-status"></p>
+          </details>
+          <div class="fixed">
+            <label for="fixed">固定模型 ID</label>
+            <div class="row"><input class="grow" id="fixed" readonly spellcheck="false"><button id="copy-fixed" class="minor">复制模型名</button></div>
+            <span id="fixed-status" class="hint" role="status"></span>
+            <p class="hint">指定固定模型 ID 会临时切换专用卡并在结束后尝试恢复，中途若手动修改网页则停止恢复。</p>
+          </div>
+        </div>
+      </section>
+      <section id="privacy">
+        <h2>编程与隐私设置</h2>
+        <label class="check"><input id="coding" type="checkbox">编程模式</label>
+        <p class="hint">客户端可将 fy_mode 设为 coding 启用。启用后将严格检查参数并按上下文限制拒绝过长输入，结果不符合指定 JSON 结构时予以拦截。工具调用仅生成建议供客户端审批，扩展不执行本机命令。</p>
+        <label>请求超时秒数<input id="timeout" type="number" min="30" max="1800" required></label>
+        <p class="hint">可设 30 至 1800 秒，客户端需等足时间，中途取消请求仍可能已扣费。</p>
+        <label class="check"><input id="filter" type="checkbox" checked>拦截疑似敏感信息</label>
+        <p class="hint">启发式检查常见密钥、私钥等疑似敏感内容，无法保证拦截所有敏感数据。</p>
+        <label class="check"><input id="fullLog" type="checkbox">本机记录完整请求与回复</label>
+        <p class="hint">关闭后本机仅保留必要的统计和恢复信息，不会删除旧日志，也不影响站点留存数据。</p>
+        <label>外发项目标识白名单<textarea rows="2" id="projects" spellcheck="false"></textarea></label>
+        <p class="hint">每行填写一个标识，留空表示不限制。填写后每个业务请求都须携带匹配的 fy_project，仅按客户端声明检查，不识别真实文件来源。</p>
+        <button id="policy-save">保存隐私设置</button>
+        <p role="status" id="policy-status"></p>
+      </section>
+      <section id="probe">
+        <h2>Dubias 行为抽检</h2>
+        <p>抽检会临时切换到当前所选组合，最多发出 3 道数字题并按 FY 实际标准扣费。正常聊天不会自动触发抽检。</p>
+        <div class="row"><strong class="grow" id="probe-target"></strong><button class="minor" id="start-probe" disabled>发起行为抽检</button></div>
+        <p class="hint">数字题通过 FY 发送并写入本地日志，由本地离线打分，不会把你的密钥或聊天内容发给外部检测站。</p>
+        <div class="result">
+          <strong id="probe-result" role="status">尚无抽检结果。</strong>
+          <progress id="probe-progress" aria-labelledby="probe-result" max="3" value="0" hidden></progress>
+          <dl id="probe-info" hidden>
+            <dt>本次抽检组合</dt><dd id="probe-model"></dd>
+            <dt>最接近模型</dt><dd id="probe-top"></dd>
+            <dt>库内首位置信度</dt><dd id="probe-chance"></dd>
+            <dt>本轮已知消耗</dt><dd id="probe-cost"></dd>
+            <dt>样本库版本日期</dt><dd id="probe-bank"></dd>
+            <dt>抽检时间</dt><dd id="probe-when"></dd>
+          </dl>
+          <p class="hint">结果只反映这几道题的回答在样本库里最像哪个模型，不能证明你每笔日常请求的实际模型或思考档位。</p>
+          <p class="hint">仅保留本次启动反代后最近一轮抽检的概要，重启反代后会清空。</p>
+        </div>
+      </section>
+    </div>
+    <div class="column">
+      <section id="audit">
+        <h2>每笔字段核对</h2>
+        <p class="hint">每次请求只核对 FY 返回的模型、来源、系数以及已提供的版本或指纹，不额外发题。如果中转站伪造一致字段，这里无法识破。</p>
+        <p id="no-report">暂无请求记录，发起对话后会在此显示每笔核对结果。</p>
+        <div id="last" hidden>
+          <div class="row"><span>最近一次核验</span><strong id="verdict" role="status"></strong></div>
+          <p id="charged" class="warn"></p>
+          <p id="dynamic" class="warn" hidden>当前为官方聚合来源，只记录实际返回字段，无法锁定具体上游。</p>
+          <dl class="comparison">
+            <dt>本笔所选组合</dt><dd id="requested"></dd>
+            <dt>回报模型与来源</dt><dd id="reported"></dd>
+            <dt id="old-label">历史基准</dt><dd id="previous"></dd>
+            <dt>model_version</dt><dd id="version"></dd>
+            <dt>system_fingerprint</dt><dd id="fingerprint"></dd>
+            <dt>本次消耗点数</dt><dd id="cost"></dd>
+          </dl>
+          <details class="fixed"><summary>最近网页回读参数</summary>
+            <dl id="observed"></dl><p class="hint">回读仅确认网页已应用该设置，不能保证中转端按此执行。</p>
+          </details>
+          <button class="minor" id="accept" hidden>采纳为新基准</button>
+        </div>
+      </section>
+      <section id="history">
+        <h2>历史统计</h2><p class="hint">汇总最近最多 60 笔进入生成环节的记录，按模型和来源组合统计。平均耗时含网页等候时间，消耗点数为已知的 FY 点数，完成率按成功返回正文计算。</p>
+        <div class="sheet"><table id="rates"></table></div>
+        <details class="fixed"><summary>近期请求</summary>
+          <div class="sheet"><table id="entries"></table></div>
+        </details>
+      </section>
+      <section id="budget">
+        <h2>费用与限制</h2>
+        <div class="current"><span>已记录消耗</span><strong id="spent">0</strong></div>
+        <label>FY 点数预算<input type="number" id="limit" step="1" min="0" required value="0"></label>
+        <p class="hint">填 0 不限预算。达到预算或有扣费不明时会阻止下次生成，本次请求仍可能超出。</p>
+        <details><summary>每笔核对设置</summary>
+          <label class="check"><input id="strict" type="checkbox" checked>缺回报时拦截</label>
+          <p class="hint">关闭后，返回缺少字段时不再拦截请求。但原有基准字段突然消失或字段直接矛盾时，仍会拦截。</p>
+        </details>
+        <div class="actions"><button id="save-audit">保存设置</button><button id="reset-cost" class="minor">清零并解除限制</button></div>
+        <p id="audit-status" role="status"></p>
+      </section>
+    </div>
+  </div>
 </main><script type="module" src="settings.js"></script></body></html>

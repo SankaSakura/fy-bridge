@@ -6,6 +6,7 @@
 *.cmd text eol=crlf
 
 # Binary assets must not receive text conversion.
+*.bin binary
 *.png binary
 *.jpg binary
 *.jpeg binary

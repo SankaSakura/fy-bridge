@@ -18,3 +18,5 @@ dist/
 .DS_Store
 Thumbs.db
 Desktop.ini
+*.before-st-compat
+fy-bridge-*-windows.zip

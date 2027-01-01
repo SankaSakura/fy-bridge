@@ -1,3 +1,5 @@
+import {validateOutput} from './extension/controls.js';
+import {checkRequest, checkSensitive, instructions, readPolicy} from './coding.mjs';
 import http from 'node:http';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
@@ -30,7 +32,9 @@ if (appId !== null && !appId.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f
 const dataDir = await bridgeDataDirectory(root);
 await mkdir(dataDir, { recursive: true });
 const appendTraffic = await createTrafficLog(dataDir);
+let policy=null;
 async function logTraffic(record) {
+  if(!policy?.fullLog)return;
   try { await appendTraffic(record); }
   catch (error) { console.error('FY traffic log write failed:', error.message); }
 }
@@ -49,6 +53,8 @@ await writeFile(path.join(dataDir, 'connection.txt'), `API 地址：${baseUrl}/v
 const jobs = new Map();
 const queue = [];
 let active = null;
+import { fixedModels, ui } from './extension/model-tools.js';
+let models = [];
 let worker = null;
 let dirty = false;
 let claimWaiter = null;
@@ -59,7 +65,7 @@ const json = (res, status, value) => {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   res.end(JSON.stringify(value));
 };
-const failure = (res, e) => json(res, e.status || 500, { error: { message: e.message || '桥接内部错误', type: 'bridge_error', code: e.code || 'bridge_error', param: null } });
+const failure = (res, e) => json(res, e.status || 500, { error: { message: e.message || '桥接内部错误', type: 'bridge_error', code: e.code || 'bridge_error', param: e.param || null, fy_verification: e.verification } });
 const authenticated = req => {
   const value = Buffer.from(req.headers.authorization?.replace(/^Bearer /, '') || '');
   const expected = Buffer.from(token);
@@ -95,16 +101,22 @@ function cancel(job, reason, status = 504, code = 'cancelled_or_timeout') {
 function claim(req, res, id) {
   if (claimWaiter) throw new BridgeError(409, 'worker_busy', '已有一个扩展后台正在领取任务。');
   if (worker && worker.id !== id && Date.now() - worker.seen < 45000) throw new BridgeError(409, 'worker_busy', '只能连接一个扩展后台。');
-  worker = { id, seen: Date.now() };
+  worker = { id, seen: Date.now(), generationParameters: req.headers['x-fy-generation-parameters'] === '1' };
   const deliver = () => {
     if (res.destroyed || res.writableEnded) return true;
-    while (queue.length && (queue[0].settled || queue[0].deadline <= Date.now())) {
+    while (queue.length && (queue[0].settled || queue[0].deadline <= Date.now() || queue[0].generationRequired && !worker?.generationParameters)) {
       const skipped = queue.shift();
-      if (!skipped.settled) cancel(skipped, '请求在队列中超时，未发起生成。');
+      if (!skipped.settled) {
+        if (skipped.generationRequired && !worker?.generationParameters) cancel(skipped, '扩展不支持生成参数，请重新加载更新后的扩展；未发起生成。', 409, 'extension_upgrade_required');
+        else cancel(skipped, '请求在队列中超时，未发起生成。');
+      }
     }
     if (dirty || active || !queue.length) return false;
     const job = queue.shift();
     job.worker = id;
+    // An idle long poll may be older than the active-job heartbeat limit.
+    // Measure the first heartbeat from actual dispatch, not poll creation.
+    worker.seen = Date.now();
     active = job;
     json(res, 200, { id: job.id, deadline: job.deadline, appId: job.appId, ...job.payload });
     job.payload = null;
@@ -121,15 +133,16 @@ function wake() {
 }
 function owner(req, job) {
   if (!job || req.headers['x-bridge-worker'] !== job.worker) throw new BridgeError(409, 'job_not_owned', '任务不存在，或由另一个扩展后台处理。');
-  worker = { id: job.worker, seen: Date.now() };
+  worker = { id: job.worker, seen: Date.now(), generationParameters: req.headers['x-fy-generation-parameters'] === '1' };
 }
 function sendCompletion(res, mapped, output) {
   if (res.destroyed || res.writableEnded) return;
-  const value = completion(output.text, output.finishReason);
+  const value = completion(output.text, output.finishReason, mapped.target?.id, output.verification);
+  if(output.proposal)value.fy_tool_proposal=output.proposal;
   if (!mapped.stream) return json(res, 200, value);
   res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-store', Connection: 'keep-alive', 'X-Accel-Buffering': 'no', 'X-FY-Stream-Mode': 'buffered' });
-  const chunk = (delta, finish) => ({ id: value.id, object: 'chat.completion.chunk', created: value.created, model: MODEL, choices: [{ index: 0, delta, finish_reason: finish }] });
-  res.write(`data: ${JSON.stringify(chunk({ role: 'assistant' }, null))}\n\n`);
+  const chunk = (delta, finish) => ({ id: value.id, object: 'chat.completion.chunk', created: value.created, model: value.model, fy_verification: value.fy_verification, choices: [{ index: 0, delta, finish_reason: finish }] });
+  res.write(`data: ${JSON.stringify(chunk({ role: 'assistant', fy_tool_proposal:output.proposal }, null))}\n\n`);
   let piece = '';
   for (const character of output.text) {
     piece += character;
@@ -140,10 +153,71 @@ function sendCompletion(res, mapped, output) {
   }
   if (piece) res.write(`data: ${JSON.stringify(chunk({ content: piece }, null))}\n\n`);
   res.write(`data: ${JSON.stringify(chunk({}, output.finishReason))}\n\n`);
-  if (mapped.includeUsage) res.write(`data: ${JSON.stringify({ id: value.id, object: 'chat.completion.chunk', created: value.created, model: MODEL, choices: [], usage: null })}\n\n`);
+  if (mapped.includeUsage) res.write(`data: ${JSON.stringify({ id: value.id, object: 'chat.completion.chunk', created: value.created, model: value.model, fy_verification: value.fy_verification, choices: [], usage: null })}\n\n`);
   res.end('data: [DONE]\n\n');
 }
 
+import { sampleRoute } from './probe.mjs';
+let probe = null;
+const probing = () => probe?.state === 'progress';
+// Both endpoints use the same conversion. Preflight never enqueues or logs a request.
+function prepareRequest(clientRequest, internal=false){
+  if(!policy)throw new BridgeError(409,'policy_required',ui.policyFail);
+  const {coding,timeout,contract}=internal
+    ? {coding:false,timeout:timeoutSeconds,contract:null}
+    : checkRequest(clientRequest,policy);
+  const mapped=mapRequest(clientRequest,models);
+  if(contract)mapped.system=[mapped.system,instructions(contract)].filter(Boolean).join('\n\n');
+  if(policy.filter && !internal){
+    // Text parts can become sensitive only after they have been joined.
+    checkSensitive(mapped.system);
+    checkSensitive(mapped.query);
+  }
+  const inputBytes=Buffer.byteLength(mapped.system)+Buffer.byteLength(mapped.query);
+  if(coding&&mapped.generation.context!==undefined&&inputBytes+256>mapped.generation.context)
+    throw new BridgeError(413,'context_too_long',ui.long);
+  return {coding,timeout,contract,mapped,inputBytes};
+}
+async function dispatch(clientRequest,res) {
+    if (!appId) throw new BridgeError(409, 'card_required', '尚未配置专用卡，请在扩展中填写自己的专用空白卡地址并保存连接。');
+    if (dirty) throw new BridgeError(423, 'restore_required', '上次任务未确认恢复配置；请先在扩展设置页完成恢复。');
+    if (!worker || Date.now() - worker.seen > 45000) throw new BridgeError(503, 'browser_offline', '扩展后台未连接。请打开 FY 扩展设置查看连接状态。');
+    if (queue.filter(j => !j.settled).length >= 8) throw new BridgeError(429, 'queue_full', '桥接队列已满。');
+
+    const {coding,timeout,contract,mapped,inputBytes}=prepareRequest(clientRequest,!res);
+    const generationRequired = Object.keys(mapped.generation).length > 0;
+    if (generationRequired && !worker.generationParameters) throw new BridgeError(409, 'extension_upgrade_required', '请重新加载支持生成参数的 FY 扩展，再重新启动反代；本次未发起生成。');
+    let resolve, reject;
+    const result = new Promise((yes, no) => { resolve = yes; reject = no; });
+    const job = { coding, contract, generationRequired, generation: mapped.generation, id: randomUUID(), appId, deadline: Date.now() + timeout * 1000, target: mapped.target, payload: { coding, contract, inputBytes, internal:!res, target: mapped.target, system: mapped.system, query: mapped.query, generation: mapped.generation }, resolve, reject, settled: false, cancelled: false };
+    jobs.set(job.id, job);
+    res?.on('close', () => { if (!job.settled) cancel(job, '客户端已断开；不会自动重发，网站上已开始的生成仍可能扣费。'); });
+    // Attach the rejection handler before disk I/O can yield to cancellation.
+    const outcome = result.then(output => ({ output }), error => ({ error }));
+    await logTraffic({ jobId: job.id, appId, kind: 'client_request', body: clientRequest, mapped: job.payload });
+    if (!job.settled && !res?.destroyed) queue.push(job);
+    else if (!job.settled) cancel(job, '客户端已断开；请求未发送。');
+    wake();
+    const settled = await outcome;
+    if (settled.error) throw settled.error;
+  return {mapped,output:settled.output};
+}
+function startProbe(target) {
+  if (probing() || !worker || Date.now()-worker.seen>45000 || dirty || stopping ||
+      active || jobs.size || queue.length) throw new BridgeError(409,'probe_busy',ui.probeBusy);
+  const route=models.find(m=>m.id===target?.id);
+  if (!route || route.price!==target.price) throw new BridgeError(409,'model_changed',ui.stale);
+  const owner=worker.id;
+  const card=appId;
+  const round=probe={target:route,state:'progress',done:0,points:0,at:Date.now()};
+  void sampleRoute(round, async prompt=>{
+    if (worker?.id!==owner || appId!==card || dirty || stopping || active || jobs.size ||
+        !models.some(x=>x.id===route.id && x.price===route.price)) throw Error();
+    const {output}=await dispatch({model:route.id,messages:[{role:'user',content:prompt}],stream:false});
+    return output;
+  });
+  return round;
+}
 const server = http.createServer(async (req, res) => {
   try {
     if (stopping) throw new BridgeError(503, 'stopping', '桥接正在退出。');
@@ -152,26 +226,62 @@ const server = http.createServer(async (req, res) => {
     if (origin && !origin.match(/^chrome-extension:\/\/[a-p]{32}$/)) throw new BridgeError(403, 'invalid_origin', '普通网页不能访问桥接。');
     const url = new URL(req.url, baseUrl);
     if (!authenticated(req)) throw new BridgeError(401, 'unauthorized', '本地 API 密钥不正确。');
-    if (req.method === 'GET' && ['/v1/models', '/models'].includes(url.pathname)) return json(res, 200, { object: 'list', data: [{ id: MODEL, object: 'model', created: 0, owned_by: 'local-fy-bridge' }] });
-    if (req.method === 'GET' && url.pathname === '/bridge/status') return json(res, 200, { version: 1, service: 'fy-bridge', nativeManaged, configurableCard: true, appId, dirty, queued: queue.filter(j => !j.settled).length, active: active?.id || null, workerConnected: !!worker && Date.now() - worker.seen < 45000, streamMode: 'buffered' });
+    if(req.method==='POST'&&url.pathname==='/v1/fy/preflight'){
+      const input=await body(req);
+      if(!worker||Date.now()-worker.seen>45000)throw new BridgeError(409,'policy_required',ui.policyFail);
+      const {coding,timeout,contract,mapped,inputBytes}=prepareRequest(input);
+      return json(res,200,{
+        local_only:true, model:mapped.target?.id??MODEL, coding, timeout_seconds:timeout,
+        input_bytes:inputBytes, minimum_context:coding?inputBytes+256:null,
+        requested:mapped.generation, output:contract?.tools?'proposal':contract?.schema?'json_schema':contract?'json_object':'text',
+        full_log:policy.fullLog, filter:policy.filter
+      });
+    }
+    if (req.method === 'GET' && ['/v1/models', '/models'].includes(url.pathname)) return json(res, 200, { object: 'list', data: [{ id: MODEL, object: 'model', created: 0, owned_by: 'local-fy-bridge' },
+      ...(worker && Date.now()-worker.seen<45000 ? models.map(m => ({...m,object:'model',created:0,owned_by:m.provider})) : [])] });
+    if (req.method === 'GET' && url.pathname === '/bridge/status') return json(res, 200, { version: 1, routeProtocol: 1, probeProtocol: 1, controlsProtocol:1, serviceBuild:'1.3.1', probing: probing(), service: 'fy-bridge', nativeManaged, configurableCard: true, appId, dirty, queued: queue.filter(j => !j.settled).length, active: active?.id || null, workerConnected: !!worker && Date.now() - worker.seen < 45000, streamMode: 'buffered' });
+    if (url.pathname==='/bridge/probe') {
+      if (req.method==='POST') return json(res,202,startProbe((await body(req,4096))?.target));
+      if (req.method==='GET') return json(res,200,probe);
+    }
     if (req.method === 'POST' && url.pathname === '/bridge/shutdown') {
       await body(req, 1024);
       if (!nativeManaged) throw new BridgeError(409, 'manual_service', '此服务由 CMD 手动启动，请在原终端按 Ctrl+C 停止。');
-      if (dirty || active || queue.some(job => !job.settled) || claimWaiter || (worker && Date.now() - worker.seen < 45000)) throw new BridgeError(409, 'bridge_busy', '请先停止接收请求，等待当前任务结束并恢复原配置。');
+      if (probing() || dirty || active || queue.some(job => !job.settled) || claimWaiter || (worker && Date.now() - worker.seen < 45000)) throw new BridgeError(409, 'bridge_busy', '请先停止接收请求，等待当前任务结束并恢复原配置。');
       json(res, 200, { stopped: true });
       shutdown();
       return;
     }
+    if (req.method==='POST'&&url.pathname==='/bridge/policy'){
+      const next=readPolicy(await body(req));
+      if(!worker||req.headers['x-bridge-worker']!==worker.id||probing()||dirty||active||jobs.size)throw new BridgeError(409,'bridge_busy',ui.busy);
+      policy=next;
+      return json(res,200,{ok:true});
+    }
     if (req.method === 'POST' && url.pathname === '/bridge/configure') {
+      if(req.headers['x-fy-controls']!=='1')throw new BridgeError(409,'extension_upgrade_required',ui.policyFail);
       const value = await body(req);
       if (typeof value?.appId !== 'string' || !value.appId.match(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)) throw new BridgeError(400, 'invalid_app_id', '专用卡地址中的 UUID 无效。');
       if (dirty) throw new BridgeError(423, 'restore_required', '请先恢复上一张卡的原配置，再切换专用卡。');
       if (active || queue.some(job => !job.settled) || claimWaiter || (worker && Date.now() - worker.seen < 45000)) throw new BridgeError(409, 'bridge_busy', '请先停止反代，等待原配置恢复后再更换专用卡。');
+      if (probing()) throw new BridgeError(409,'probe_busy',ui.probeBusy);
+      const next=readPolicy(value.policy);
+      if (appId !== value.appId.toLowerCase()) probe=null;
+      models = fixedModels(value.models);
+      policy=next;
       appId = value.appId.toLowerCase();
       worker = null;
       return json(res, 200, { appId });
     }
+    if (req.method === 'POST' && url.pathname === '/bridge/models') {
+      const value = await body(req);
+      if (probing() || !worker || req.headers['x-bridge-worker'] !== worker.id || appId !== value.appId || active || queue.length)
+        throw new BridgeError(409, 'bridge_busy', ui.busy);
+      models = fixedModels(value.models);
+      return json(res, 200, { count: models.length });
+    }
     if (req.method === 'GET' && url.pathname === '/bridge/claim') {
+      if (!policy || req.headers['x-fy-controls']!=='1'||req.headers['x-fy-routes'] !== '1') throw new BridgeError(409, 'extension_upgrade_required', '本地服务版本不匹配。');
       if (!appId) throw new BridgeError(409, 'card_required', '尚未配置专用卡，请在扩展中填写自己的专用空白卡地址并保存连接。');
       const id = req.headers['x-bridge-worker'];
       if (typeof id !== 'string' || !id.match(/^[a-zA-Z0-9-]{1,80}$/)) throw new BridgeError(400, 'worker_required', '缺少扩展后台标识，请重新加载插件。');
@@ -211,7 +321,7 @@ const server = http.createServer(async (req, res) => {
       } else if (worker && worker.id !== id && Date.now() - worker.seen < 45000) {
         throw new BridgeError(409, 'worker_not_owned', 'Traffic worker is not current.');
       }
-      await appendTraffic({ workerId: id, ...value });
+      if(policy?.fullLog)await appendTraffic({ workerId: id, ...value });
       return json(res, 200, { recorded: true });
     }
     if (req.method === 'POST' && url.pathname === '/bridge/result') {
@@ -222,10 +332,30 @@ const server = http.createServer(async (req, res) => {
       if (active !== job) throw new BridgeError(409, 'job_not_active', '任务不是当前活动任务。');
       await logTraffic({ jobId: job.id, appId: job.appId, kind: 'bridge_result', result });
       if (result.restored !== true) dirty = true;
-      if (result.error) settle(job, new BridgeError(502, 'fy_error', String(result.error).slice(0, 600)));
+      if(!job.settled&&Date.now()>=job.deadline)cancel(job,'桥接超时；未自动重发，请先查看 fy 中是否已有结果。');
+      if (result.error) settle(job, Object.assign(new BridgeError(result.verification?.blocked ? 422 : 502,
+        result.verification?.blocked ? 'fy_verification_failed' : 'fy_error', String(result.error).slice(0,600)), { verification: result.verification }));
+      else if (!result.verification || result.verification.blocked || !['match','missing','baseline'].includes(result.verification.status)
+        || job.target && job.target.id !== result.verification.selected?.id)
+        settle(job, new BridgeError(422, 'fy_verification_failed', ui.mismatch));
       else if (result.restored !== true) settle(job, new BridgeError(502, 'restore_failed', 'FY 原配置尚未恢复；请在扩展设置页完成恢复。'));
       else if (typeof result.text !== 'string' || !result.text.length || result.text.length > 4 * 1024 * 1024 || !['stop', 'length', 'content_filter'].includes(result.finishReason)) settle(job, new BridgeError(502, 'invalid_upstream_result', 'fy 回复格式不受支持。'));
-      else settle(job, null, { text: result.text, finishReason: result.finishReason });
+      else if (job.generationRequired && (!result.generationApplied || typeof result.generationApplied !== 'object' || Array.isArray(result.generationApplied) || Object.keys(result.generationApplied).length !== Object.keys(job.generation).length || Object.entries(job.generation).some(([key, value]) => {
+        const applied = result.generationApplied[key];
+        return key === 'max_tokens' && !job.coding
+          ? !Number.isSafeInteger(applied) || applied < 1 || applied > value
+          : applied !== value;
+      }))) settle(job, new BridgeError(502, 'generation_not_confirmed', '页面没有确认全部生成参数已保存，不能将此回复作为符合请求的结果。请查看 FY 已有结果，不会自动重发。'));
+      else {
+        try {
+          if(job.contract&&result.finishReason!=='stop')throw Error(ui.format);
+          // Derive the advisory proposal from the validated reply, never a second payload.
+          const proposal=validateOutput(result.text,job.contract);
+          settle(job,null,{proposal:proposal||undefined,verification:result.verification,text:result.text,finishReason:result.finishReason});
+        }catch{
+          settle(job,Object.assign(new BridgeError(422,'invalid_output',ui.format),{verification:result.verification}));
+        }
+      }
       jobs.delete(job.id);
       active = null;
       json(res, 200, { accepted: true, dirty });
@@ -244,28 +374,10 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     if (req.method === 'POST' && ['/v1/chat/completions', '/chat/completions'].includes(url.pathname)) {
-      if (!appId) throw new BridgeError(409, 'card_required', '尚未配置专用卡，请在扩展中填写自己的专用空白卡地址并保存连接。');
-      if (dirty) throw new BridgeError(423, 'restore_required', '上次任务未确认恢复配置；请先在扩展设置页完成恢复。');
-      if (!worker || Date.now() - worker.seen > 45000) throw new BridgeError(503, 'browser_offline', '扩展后台未连接。请打开 FY 扩展设置查看连接状态。');
-      if (queue.filter(j => !j.settled).length >= 8) throw new BridgeError(429, 'queue_full', '桥接队列已满。');
       const clientRequest = await body(req);
-      const mapped = mapRequest(clientRequest);
-      if (dirty || !worker || Date.now() - worker.seen > 45000) throw new BridgeError(503, 'browser_not_ready', '扩展后台当前不可用。');
-      if (queue.filter(j => !j.settled).length >= 8) throw new BridgeError(429, 'queue_full', '桥接队列已满。');
-      let resolve, reject;
-      const result = new Promise((yes, no) => { resolve = yes; reject = no; });
-      const job = { id: randomUUID(), appId, deadline: Date.now() + timeoutSeconds * 1000, payload: { system: mapped.system, query: mapped.query }, resolve, reject, settled: false, cancelled: false };
-      jobs.set(job.id, job);
-      res.on('close', () => { if (!job.settled) cancel(job, '客户端已断开；不会自动重发，网站上已开始的生成仍可能扣费。'); });
-      // Attach the rejection handler before disk I/O can yield to cancellation.
-      const outcome = result.then(output => ({ output }), error => ({ error }));
-      await logTraffic({ jobId: job.id, appId, kind: 'client_request', body: clientRequest, mapped: job.payload });
-      if (!job.settled && !res.destroyed) queue.push(job);
-      else if (!job.settled) cancel(job, '客户端已断开；请求未发送。');
-      wake();
-      const settled = await outcome;
-      if (settled.error) throw settled.error;
-      sendCompletion(res, mapped, settled.output);
+      if (probing()) throw new BridgeError(409,'probe_busy',ui.probeBusy);
+      const {mapped,output} = await dispatch(clientRequest,res);
+      sendCompletion(res,mapped,output);
       return;
     }
     throw new BridgeError(404, 'not_found', '接口不存在。');
